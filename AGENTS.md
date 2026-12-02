@@ -189,6 +189,19 @@ is absent. Add an application name to `apps` and restart the service.
 `make user-install` installs both units. `sonos-pin-app.service` is wanted by
 `graphical-session.target`, so it comes back with the session.
 
+Disable the pin entirely with `systemctl --user disable --now sonos-pin-app` and
+leave `apps` empty in the config, so a re-enable starts inert. The watcher moves
+the stream back within a second or two, which reads in Plasma's audio settings as
+"you cannot choose another output": the app is put back before the change sticks.
+With the unit disabled a stream stays where it is put. Re-enable with
+`systemctl --user enable --now sonos-pin-app` after putting the app name back in
+the config.
+
+Measured on 2026-12-02: over 1 day 21 hours the idle watcher accumulated 22h28m
+of CPU, because `pactl subscribe` plus the five second recheck wakes it
+constantly. It is not expensive in memory, but it is not free, and it is a reason
+not to leave it running when nothing is pinned.
+
 ## Failure symptoms
 
 - No sinks: discovery found nothing, or pactl is not talking to pipewire-pulse.

@@ -19,8 +19,8 @@ video and games. Nothing here can reduce it.
 
 ## What this fork changes
 
-Three things: a tray that works on Wayland, an install that stays in the home
-directory, and a lossless stream.
+Four things: a tray that works on Wayland, an install that stays in the home
+directory, a selectable codec, and near-zero cost when nothing is playing.
 
 The tray runs on AppIndicator3 instead of `Gtk.StatusIcon`. Upstream's tray
 helper draws an XEmbed icon, and XEmbed has no status area on Wayland, so the
@@ -34,11 +34,19 @@ Installing is rootless. Upstream's `make install` writes to `/usr/local` and
 image based distribution. The `user-install` target builds and copies everything
 into the home directory instead. `make user-uninstall` reverses it.
 
-The stream is lossless FLAC at 48 kHz instead of MP3 at 192 kbps. Upstream's
-comment says MP3 is the only format Sonos accepts on a live stream, and that is
-not true of this hardware. The speaker advertises `audio/flac` and plays a
-chunked FLAC pipe, so the quality ceiling moved. Details and the measured cost
-are under Codec below.
+The codec is selectable, and the default is MP3 at 320 kbps. Upstream's comment
+says MP3 is the only format Sonos accepts on a live stream, which is not true of
+this hardware: the speaker advertises `audio/flac` and plays a chunked FLAC pipe.
+It does not hold a long FLAC stream, though, so lossless is opt in rather than
+the default. Details are under Codec below.
+
+Audio is produced only while something is playing. Upstream runs the encoder
+from startup to shutdown and polls PulseAudio twice a second, which together cost
+about five percent of one core to ship silence to a paused speaker. Here the
+encoder starts when an application plays into the sink and stops when the speaker
+is paused, and PulseAudio state comes from an event subscription instead of a
+poll. Idle cost is under one percent of one core. Measurements are under Idle
+cost below.
 
 ## Install
 
@@ -130,6 +138,32 @@ live.
 Adding a format means adding a `Codec` value in `audio/codec.go` with its ffmpeg
 arguments, path extension and MIME type, and confirming the speaker lists that
 type in `ConnectionManager.GetProtocolInfo`. `AGENTS.md` carries the query.
+
+## Idle cost
+
+The encoder only exists while an application is playing into the sink. When the
+speaker is paused there is no ffmpeg process and no capture client, and the
+daemon learns about new audio from a single long-lived `pactl subscribe` instead
+of forking `pactl` on a timer.
+
+Measured on this host by sampling `/proc` over fifteen second windows, with the
+service started and stopped back to back, idle cost of the whole stack:
+
+| version | idle cost |
+| --- | --- |
+| upstream, encoder always running and polling | about 5 percent of one core |
+| encoder on demand, polling | about 5 percent of one core |
+| encoder on demand, event driven | 0.3 to 1.2 percent of one core |
+
+The encoder alone was 2.2 percent in ffmpeg; the rest was PipeWire and
+WirePlumber servicing four `pactl` forks a second, which is why stopping the
+encoder did not help until the polling went too. The remaining fraction is
+WirePlumber keeping the null sink in the graph.
+
+Starting on demand costs up to 0.4 seconds before the encoder has bytes, and the
+speaker is pointed at the stream only after that, so the first fraction of a
+second of the first track is lost. The speaker's own two to five second buffer
+makes that invisible in practice.
 
 ## Limits
 

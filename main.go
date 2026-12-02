@@ -41,10 +41,10 @@ type deviceStream struct {
 	device      *sonos.Device
 	sinkName    string
 	moduleIdx   int
-	ffmpegCmd   *exec.Cmd
 	player      *sonos.Player
 	broadcaster *stream.Broadcaster
 	streamURL   string
+	enc         *encoder
 }
 
 func main() {
@@ -160,44 +160,15 @@ func run() {
 		broadcaster := stream.NewBroadcaster(description, codec.ContentType)
 		srv.AddStream(streamPath, broadcaster)
 
-		ffmpegCmd, stdout, err := audio.StartEncoder(ctx, sinkName, codec)
-		if err != nil {
-			log.Printf("Failed to start encoder for %s: %v", dev.Name, err)
-			audio.DestroySink(moduleIdx)
-			continue
-		}
-
-		go func() {
-			buf := make([]byte, 4096)
-			for {
-				n, err := stdout.Read(buf)
-				if n > 0 {
-					broadcaster.Write(buf[:n])
-				}
-				if err != nil {
-					// The encoder ended. Normally that is a suspend, a
-					// PipeWire restart or a dead sink, and the process is
-					// past saving: the stream server, the sink and the
-					// speaker's URI all have to be built again. Let systemd
-					// do that instead of rebuilding in place, which is how
-					// this drifts from the startup path.
-					if ctx.Err() == nil {
-						log.Printf("[%s] encoder stopped: %v, restarting", dev.Name, err)
-						os.Exit(1)
-					}
-					return
-				}
-			}
-		}()
-
-		streams = append(streams, deviceStream{
+		built := deviceStream{
 			device:      dev,
 			sinkName:    sinkName,
 			moduleIdx:   moduleIdx,
-			ffmpegCmd:   ffmpegCmd,
 			player:      sonos.NewPlayer(dev),
 			broadcaster: broadcaster,
-		})
+		}
+		built.enc = newEncoder(ctx, sinkName, codec, broadcaster)
+		streams = append(streams, built)
 
 		fmt.Printf("  Sonos - %-20s  sink: %s\n", dev.Name, sinkName)
 	}
@@ -213,7 +184,9 @@ func run() {
 
 	time.Sleep(time.Second)
 
-	// Tell each Sonos to play its stream
+	// Start a stream only if something is already playing into the sink. With
+	// no client the speaker has nothing to read, so it is left alone rather
+	// than being stopped and pointed at a stream that carries silence.
 	for i := range streams {
 		s := &streams[i]
 		sanitized := audio.SanitizeName(s.device.Name)
@@ -222,15 +195,20 @@ func run() {
 
 		fmt.Printf("  %s → %s\n", s.device.Name, s.streamURL)
 
-		s.player.Stop()
-		attachAndPlay(s)
+		if audio.HasSinkInputs(s.sinkName) && s.enc.Start() == nil {
+			attachAndPlay(s)
+		}
 	}
+
+	// Watch PulseAudio once for everyone. Polling it meant forking pactl four
+	// times a second, which cost more CPU than the audio path itself.
+	watcher := audio.StartWatcher(ctx)
 
 	// Start volume sync, activity monitor and the liveness check for each stream
 	for i := range streams {
 		s := &streams[i]
-		go syncVolume(ctx, *s)
-		go monitorActivity(ctx, s)
+		go syncVolume(ctx, *s, watcher)
+		go monitorActivity(ctx, s, watcher)
 		go supervise(ctx, s)
 	}
 
@@ -257,7 +235,7 @@ func run() {
 	}
 	cancel()
 	for _, s := range streams {
-		s.ffmpegCmd.Wait()
+		s.enc.Stop()
 		audio.DestroySink(s.moduleIdx)
 	}
 	srv.Stop()
@@ -265,8 +243,9 @@ func run() {
 
 // syncVolume syncs the PulseAudio sink volume to the Sonos device.
 // On startup, reads Sonos volume and sets the sink to match.
-// Then polls for user changes and forwards them to Sonos.
-func syncVolume(ctx context.Context, s deviceStream) {
+// Then forwards user changes to Sonos, reacting to sink events rather than
+// polling. A slow ticker resyncs in case an event was missed.
+func syncVolume(ctx context.Context, s deviceStream, w *audio.Watcher) {
 	// Initialize sink volume from current Sonos volume
 	if vol, err := s.player.GetVolume(); err == nil {
 		var sonosVol int
@@ -275,8 +254,13 @@ func syncVolume(ctx context.Context, s deviceStream) {
 		audio.SetSinkVolume(s.sinkName, sinkVol)
 	}
 
-	ticker := time.NewTicker(500 * time.Millisecond)
+	events, unsub := w.Subscribe()
+	defer unsub()
+
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+
+	sinkIdx := audio.GetSinkIndex(s.sinkName)
 
 	// Start tracking from the current sink volume so we don't
 	// send a volume change on the first tick
@@ -287,17 +271,29 @@ func syncVolume(ctx context.Context, s deviceStream) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sinkVol := audio.GetSinkVolume(s.sinkName)
-			if sinkVol < 0 || sinkVol == lastVolume {
+			sinkIdx = audio.GetSinkIndex(s.sinkName)
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			// Only a change on our own sink can be a volume change. Our own
+			// SetSinkVolume produces one of these too, and comparing against
+			// lastVolume is what keeps that from becoming a loop.
+			if ev.Kind != "sink" || sinkIdx == "" || strconv.Itoa(ev.Index) != sinkIdx {
 				continue
 			}
-			lastVolume = sinkVol
-
-			// Map sink volume (0-65536) to Sonos volume (0-100)
-			sonosVol := sinkVol * 100 / 65536
-			sonosVol = min(sonosVol, 100)
-			s.player.SetVolume(sonosVol)
 		}
+
+		sinkVol := audio.GetSinkVolume(s.sinkName)
+		if sinkVol < 0 || sinkVol == lastVolume {
+			continue
+		}
+		lastVolume = sinkVol
+
+		// Map sink volume (0-65536) to Sonos volume (0-100)
+		sonosVol := sinkVol * 100 / 65536
+		sonosVol = min(sonosVol, 100)
+		s.player.SetVolume(sonosVol)
 	}
 }
 
@@ -332,54 +328,107 @@ func idleGrace() time.Duration {
 }
 
 // monitorActivity watches for sink inputs. When no apps have played to our sink
-// for the grace period, pause the speaker. When an app starts playing, resume.
-func monitorActivity(ctx context.Context, s *deviceStream) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+// for the grace period, pause the speaker and stop the encoder. When an app
+// starts playing, start the encoder and resume.
+//
+// The set of streams on the sink is tracked from PulseAudio events rather than
+// re-queried every second. A ticker still drives the grace and the heal check,
+// but it runs on local state, so its cost is a timer rather than four pactl
+// forks a second. A slow resync covers a missed event.
+func monitorActivity(ctx context.Context, s *deviceStream, w *audio.Watcher) {
+	events, unsub := w.Subscribe()
+	defer unsub()
 
 	grace := idleGrace()
-	wasActive := true // assume active on startup since we just called Play
+	wasActive := s.enc.Running()
 	var quietSince time.Time
 	lastHeal := time.Now()
+
+	sinkIdx := audio.GetSinkIndex(s.sinkName)
+	known := map[int]bool{}
+	for _, i := range audio.SinkInputs(s.sinkName) {
+		known[i] = true
+	}
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	resync := time.NewTicker(30 * time.Second)
+	defer resync.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if audio.HasSinkInputs(s.sinkName) {
-				quietSince = time.Time{}
-				if !wasActive {
-					log.Printf("[%s] Audio detected, resuming Sonos", s.device.Name)
-					attachAndPlay(s)
-					wasActive = true
-					lastHeal = time.Now()
-				} else if time.Since(lastHeal) >= 10*time.Second {
-					// The speaker can end up stopped or paused while audio
-					// keeps flowing, which is what a dropped stream looks
-					// like from here. Point it back at the stream instead of
-					// waiting for an input transition that never comes.
-					switch st := s.player.TransportState(); st {
-					case "", "PLAYING", "TRANSITIONING":
-					default:
-						log.Printf("[%s] speaker is %s while audio plays, re-attaching",
-							s.device.Name, st)
-						attachAndPlay(s)
-					}
-					lastHeal = time.Now()
+		case <-resync.C:
+			sinkIdx = audio.GetSinkIndex(s.sinkName)
+			known = map[int]bool{}
+			for _, i := range audio.SinkInputs(s.sinkName) {
+				known[i] = true
+			}
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			if ev.Kind != "sink-input" {
+				continue
+			}
+			switch ev.Op {
+			case "remove":
+				delete(known, ev.Index)
+			case "new", "change":
+				// A stream we already know about produces these constantly;
+				// only an unknown one is worth a query.
+				if !known[ev.Index] && audio.SinkInputOnSink(sinkIdx, ev.Index) {
+					known[ev.Index] = true
 				}
-				continue
 			}
-			if quietSince.IsZero() {
-				quietSince = time.Now()
-				continue
+		}
+
+		if len(known) > 0 {
+			quietSince = time.Time{}
+			if !wasActive {
+				// The encoder comes up before the speaker is pointed at the
+				// stream. A speaker that fetches a stream which then produces
+				// nothing stops on its own.
+				if err := s.enc.Start(); err != nil {
+					log.Printf("[%s] encoder failed to start: %v", s.device.Name, err)
+					continue
+				}
+				log.Printf("[%s] Audio detected, resuming Sonos", s.device.Name)
+				attachAndPlay(s)
+				wasActive = true
+				lastHeal = time.Now()
+			} else if time.Since(lastHeal) >= 10*time.Second {
+				// The speaker can end up stopped or paused while audio
+				// keeps flowing, which is what a dropped stream looks
+				// like from here. Point it back at the stream instead of
+				// waiting for an input transition that never comes.
+				switch st := s.player.TransportState(); st {
+				case "", "PLAYING", "TRANSITIONING":
+				default:
+					log.Printf("[%s] speaker is %s while audio plays, re-attaching",
+						s.device.Name, st)
+					attachAndPlay(s)
+				}
+				lastHeal = time.Now()
 			}
-			if wasActive && time.Since(quietSince) >= grace {
-				log.Printf("[%s] Silent for %.0fs, pausing Sonos",
-					s.device.Name, grace.Seconds())
-				s.player.Pause()
-				wasActive = false
-			}
+			continue
+		}
+		if quietSince.IsZero() {
+			quietSince = time.Now()
+			continue
+		}
+		if wasActive && time.Since(quietSince) >= grace {
+			log.Printf("[%s] Silent for %.0fs, pausing Sonos",
+				s.device.Name, grace.Seconds())
+			s.player.Pause()
+			// Nothing is playing into the sink, so nothing needs encoding.
+			// Drop any lingering client first so it is not left waiting on a
+			// stream that will not carry another byte.
+			s.broadcaster.Drop()
+			s.enc.Stop()
+			wasActive = false
 		}
 	}
 }

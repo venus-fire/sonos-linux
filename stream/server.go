@@ -64,6 +64,19 @@ func (b *Broadcaster) unsubscribe(ch chan []byte) {
 	b.mu.Unlock()
 }
 
+// Drop ends every attached client's request. It is used when the encoder is
+// stopping: a client left attached to a stream that will not carry another byte
+// waits for its own timeout instead of noticing, and the speaker holds the sink
+// open in the meantime.
+func (b *Broadcaster) Drop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ch := range b.clients {
+		close(ch)
+	}
+	b.clients = make(map[chan []byte]struct{})
+}
+
 // Server serves encoded audio over HTTP, one path per Sonos device.
 type Server struct {
 	mux        *http.ServeMux

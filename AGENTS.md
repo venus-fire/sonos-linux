@@ -148,7 +148,7 @@ Three rules, each learned from a failure on this host.
   nothing. Every resume goes through `attachAndPlay`, which re-sets the URI when
   the broadcaster has no clients.
 - **Silence starves the speaker even when the app has not paused it.** A null
-  sink whose inputs are idle produces a trickle of FLAC, the speaker's buffer
+  sink whose inputs are idle produces a trickle of audio, the speaker's buffer
   drains, and it stops on its own while the app still believes it is playing.
   `monitorActivity` therefore asks the speaker for its transport state every ten
   seconds while audio is flowing, and re-attaches when it is not PLAYING or
@@ -158,6 +158,46 @@ Three rules, each learned from a failure on this host.
   between tracks, so a quiet tick means nothing. `SONOS_IDLE_GRACE` seconds of
   no input, four by default, are required before the speaker is paused.
 
+## The encoder only runs while audio does
+
+Upstream starts ffmpeg at boot and never stops it, so a paused speaker is fed
+encoded digital silence forever. On this host that was 2.2 percent of one core
+in ffmpeg, plus PipeWire wakeups to feed it.
+
+`encoder.go` owns the process now. `Start()` brings ffmpeg up and returns once
+the first byte has arrived; `Stop()` cancels the context, which kills ffmpeg,
+and waits for the pump goroutine to finish. `monitorActivity` starts the encoder
+and only then calls `attachAndPlay`, because a speaker that fetches a stream
+which produces nothing stops again by itself. On idle it pauses the speaker,
+calls `Broadcaster.Drop()` to end any attached client, then stops the encoder.
+
+An encoder that ends without being asked to is still a fatal state: the pump
+calls `os.Exit(1)` so systemd rebuilds sink, encoder and stream in the startup
+path's order. `ctx.Err() != nil` is what distinguishes the intentional stop from
+that case, so never cancel the app context to stop one encoder.
+
+Startup no longer calls `player.Stop()` and attaches blindly. It attaches only
+if `HasSinkInputs` is already true, so restarting the service does not hijack a
+speaker that is playing something of its own.
+
+## PulseAudio state comes from events, not polls
+
+`audio/events.go` runs one `pactl subscribe` for the whole process and fans the
+parsed events out to subscribers. Each fork of `pactl` is a client connect and
+disconnect that PipeWire and WirePlumber have to service, and the old polling
+design did four a second: sink volume twice a second, sink inputs twice a
+second, sink liveness every five seconds. That was about 3 percent of one core
+with nothing playing, which is why stopping ffmpeg alone did not show up in the
+measurement.
+
+`monitorActivity` keeps the set of stream indices on the sink from events and
+queries only when an unknown index appears. The one second ticker still drives
+the grace period and the heal check, but it reads local state, so it costs a
+timer. A thirty second resync re-reads the sink in case an event was dropped.
+`syncVolume` reacts to `change` events on its own sink index and keeps a thirty
+second fallback. Setting the sink volume from the daemon itself produces one of
+those events, and the `lastVolume` comparison is what stops that from looping.
+
 Recovery from a state the process cannot fix in place, which is a suspend, a
 PipeWire restart or a vanished sink: the encoder pipe ends or `SinkExists`
 fails, and the process exits so systemd rebuilds the sink, the encoder and the
@@ -166,6 +206,25 @@ stream in the startup order. Rebuilding in place drifts from that path.
 `StartEncoder` also waits for the first byte, up to three attempts. A freshly
 created null sink can leave ffmpeg attached, visible in the mixer as a running
 capture node, producing nothing at all.
+
+Verification, after any change to either path:
+
+```
+# idle: no ffmpeg, no fork storm
+pgrep -a ffmpeg                    # expect nothing while the speaker is paused
+pgrep -af 'pactl subscribe'        # expect exactly one
+# on demand: play a tone and watch the sequence
+ffmpeg -y -f lavfi -i 'sine=frequency=440:duration=10' -af volume=0.15 /tmp/tone.wav
+paplay --device=sonos_den /tmp/tone.wav
+journalctl --user -u sonos-linux -f
+```
+
+Expected: `encoder started`, `Audio detected, resuming Sonos`, the speaker's
+`GET /stream/den.*`, then after the tone ends `Silent for 4s, pausing Sonos` and
+`encoder stopped`. Measured start latency from `paplay` to `encoder started` is
+about 0.4 seconds. To measure the cost itself, sample `/proc/*/stat` for
+pipewire, pipewire-pulse, wireplumber and ffmpeg over a fifteen second window
+with the service running and again with it stopped, and compare.
 
 ## One application on the speaker
 

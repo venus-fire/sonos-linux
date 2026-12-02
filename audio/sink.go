@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -147,6 +148,48 @@ func HasSinkInputs(sinkName string) bool {
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[1] == idx {
+			return true
+		}
+	}
+	return false
+}
+
+// SinkInputs lists the stream indices currently attached to the named sink.
+func SinkInputs(sinkName string) []int {
+	idx := GetSinkIndex(sinkName)
+	if idx == "" {
+		return nil
+	}
+	out, err := exec.Command("pactl", "list", "short", "sink-inputs").Output()
+	if err != nil {
+		return nil
+	}
+	var found []int
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == idx {
+			if n, err := strconv.Atoi(fields[0]); err == nil {
+				found = append(found, n)
+			}
+		}
+	}
+	return found
+}
+
+// SinkInputOnSink reports whether one stream index sits on the given sink
+// index. One pactl call answers it, which is why callers cache the sink index.
+func SinkInputOnSink(sinkIdx string, input int) bool {
+	if sinkIdx == "" {
+		return false
+	}
+	out, err := exec.Command("pactl", "list", "short", "sink-inputs").Output()
+	if err != nil {
+		return false
+	}
+	want := strconv.Itoa(input)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == sinkIdx && fields[0] == want {
 			return true
 		}
 	}
